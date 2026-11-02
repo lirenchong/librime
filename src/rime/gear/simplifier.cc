@@ -5,6 +5,7 @@
 // 2011-12-12 GONG Chen <chen.sst@gmail.com>
 //
 #include <boost/algorithm/string.hpp>
+#include <iterator>
 #include <stdint.h>
 #include <utf8.h>
 #include <utility>
@@ -12,11 +13,15 @@
 #include <rime/common.h>
 #include <rime/config.h>
 #include <rime/context.h>
+#include <rime/dict/dictionary.h>
 #include <rime/engine.h>
+#include <rime/language.h>
 #include <rime/schema.h>
 #include <rime/service.h>
+#include <rime/ticket.h>
 #include <rime/translation.h>
 #include <rime/gear/simplifier.h>
+#include <rime/gear/translator_commons.h>
 #include <opencc/Config.hpp>  // Place OpenCC #includes here to avoid VS2015 compilation errors
 #include <opencc/Converter.hpp>
 #include <opencc/Conversion.hpp>
@@ -49,6 +54,11 @@ class Opencc {
     } catch (...) {
       LOG(ERROR) << "opencc config not found: " << config_path_;
     }
+  }
+
+  bool HasExactMatch(const string& text) {
+    Initialize();
+    return dict_ && !dict_->Match(text).IsNull();
   }
 
   bool ConvertWord(const string& text, vector<string>* forms) {
@@ -183,6 +193,7 @@ Simplifier::Simplifier(const Ticket& ticket, an<Opencc> opencc)
     config->GetBool(name_space_ + "/inherit_comment", &inherit_comment_);
     comment_formatter_.Load(config->GetList(name_space_ + "/comment_format"));
     config->GetBool(name_space_ + "/random", &random_);
+    config->GetBool(name_space_ + "/whole_input_only", &whole_input_only_);
     config->GetString(name_space_ + "/option_name", &option_name_);
     if (auto types = config->GetList(name_space_ + "/excluded_types")) {
       for (auto it = types->begin(); it != types->end(); ++it) {
@@ -231,6 +242,51 @@ an<Translation> Simplifier::Apply(an<Translation> translation,
   return New<SimplifiedTranslation>(translation, this);
 }
 
+static string preserve_qian_reading(Engine* engine,
+                                    const an<Candidate>& original,
+                                    const string& converted) {
+  // OpenCC is text-only: 乾 -> 干 is valid for gan, not for qian. Use the
+  // selected native dictionary code, never the typed abbreviation or a reverse
+  // lookup containing both readings. Do not replace the legitimate qian 乾
+  // with 千, and leave non-phonetic/foreign dictionaries untouched.
+  if (original->text().find("乾") == string::npos ||
+      converted.find("干") == string::npos)
+    return converted;
+  auto phrase = As<Phrase>(Candidate::GetGenuineCandidate(original));
+  if (!phrase || !phrase->language() || phrase->text() != original->text() ||
+      (phrase->type() != "phrase" && phrase->type() != "user_phrase" &&
+       phrase->type() != "sentence"))
+    return converted;
+  auto* component = Dictionary::Require("dictionary");
+  if (!component)
+    return converted;
+  the<Dictionary> dictionary(component->Create(Ticket(engine, "translator")));
+  if (!dictionary || !dictionary->Load())
+    return converted;
+  string language;
+  engine->schema()->config()->GetString("translator/user_dict", &language);
+  if (language.empty())
+    language = Language::get_language_component(dictionary->name());
+  if (phrase->language()->name() != language)
+    return converted;
+  vector<string> reading;
+  if (!dictionary->Decode(phrase->code(), &reading))
+    return converted;
+  vector<uint32_t> source, target;
+  utf8::utf8to32(original->text().begin(), original->text().end(),
+                 std::back_inserter(source));
+  utf8::utf8to32(converted.begin(), converted.end(), std::back_inserter(target));
+  if (source.size() != reading.size() || source.size() != target.size())
+    return converted;
+  for (size_t i = 0; i < source.size(); ++i) {
+    if (source[i] == U'乾' && target[i] == U'干' && reading[i] == "qian")
+      target[i] = U'乾';
+  }
+  string result;
+  utf8::utf32to8(target.begin(), target.end(), std::back_inserter(result));
+  return result;
+}
+
 void Simplifier::PushBack(const an<Candidate>& original,
                           CandidateQueue* result,
                           const string& simplified) {
@@ -244,11 +300,11 @@ void Simplifier::PushBack(const an<Candidate>& original,
   if (show_in_comment_) {
     text = original->text();
     if (show_tips) {
-      tips = simplified;
+      tips = preserve_qian_reading(engine_, original, simplified);
       comment_formatter_.Apply(&tips);
     }
   } else {
-    text = simplified;
+    text = preserve_qian_reading(engine_, original, simplified);
     if (show_tips) {
       tips = original->text();
       bool modified = comment_formatter_.Apply(&tips);
@@ -264,6 +320,14 @@ void Simplifier::PushBack(const an<Candidate>& original,
 bool Simplifier::Convert(const an<Candidate>& original,
                          CandidateQueue* result) {
   if (excluded_types_.find(original->type()) != excluded_types_.end()) {
+    return false;
+  }
+  // Emoji triggers are opt-in whole-input conversions, not substitutions in
+  // a sentence or candidates for its prefix/remaining unselected segment.
+  if (whole_input_only_ &&
+      (original->start() != 0 ||
+       original->end() != engine_->context()->input().size() ||
+       !opencc_->HasExactMatch(original->text()))) {
     return false;
   }
   bool success = false;

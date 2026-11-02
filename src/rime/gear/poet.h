@@ -40,6 +40,13 @@ class Poet {
                             size_t total_length,
                             const string& preceding_text);
 
+  // Up to seven complete lines, including dictionary-backed 他/她 counterparts.
+  // Leave script-converted deduplication to the existing filters. Not global
+  // K-best: partial lines still merge by their two-word scoring context.
+  vector<an<Sentence>> MakeSentences(const WordGraph& graph,
+                                   size_t total_length,
+                                   const string& preceding_text);
+
   template <class TranslatorT>
   an<Translation> ContextualWeighted(an<Translation> translation,
                                      const string& input,
@@ -58,9 +65,10 @@ class Poet {
 
  private:
   template <class Strategy>
-  an<Sentence> MakeSentenceWithStrategy(const WordGraph& graph,
-                                        size_t total_length,
-                                        const string& preceding_text);
+  vector<an<Sentence>> MakeSentencesWithStrategy(
+      const WordGraph& graph,
+      size_t total_length,
+      const string& preceding_text);
 
   const Language* language_;
   the<Grammar> grammar_;

@@ -42,6 +42,7 @@ class Simplifier : public Filter, TagMatching {
   bool inherit_comment_ = true;
   Projection comment_formatter_;
   bool random_ = false;
+  bool whole_input_only_ = false;
 };
 
 class SimplifierComponent : public Simplifier::Component {

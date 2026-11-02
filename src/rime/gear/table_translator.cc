@@ -216,6 +216,7 @@ TableTranslator::TableTranslator(const Ticket& ticket)
     config->GetBool(name_space_ + "/enable_charset_filter",
                     &enable_charset_filter_);
     config->GetBool(name_space_ + "/enable_sentence", &enable_sentence_);
+    config->GetBool(name_space_ + "/enable_partial_input", &enable_partial_input_);
     config->GetBool(name_space_ + "/sentence_over_completion",
                     &sentence_over_completion_);
     config->GetBool(name_space_ + "/enable_encoder", &enable_encoder_);
@@ -249,6 +250,12 @@ an<Translation> TableTranslator::Query(const string& input,
              << segment.end << ")";
 
   FinishSession();
+
+  // Exact short codes must not activate inside a longer composition, including
+  // the prefix exposed by moving the caret or a suffix after selecting a word.
+  if (!enable_partial_input_ &&
+      (segment.start != 0 || input != engine_->context()->input()))
+    return nullptr;
 
   bool enable_user_dict =
       user_dict_ && user_dict_->loaded() && !IsUserDictDisabledFor(input);

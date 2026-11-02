@@ -98,6 +98,18 @@ ConcreteEngine::~ConcreteEngine() {
 
 bool ConcreteEngine::ProcessKey(const KeyEvent& key_event) {
   DLOG(INFO) << "process key: " << key_event;
+  if (!key_event.release()) {
+    int key = key_event.keycode();
+    bool deletion = key == XK_BackSpace || key == XK_Delete;
+    bool external_edit = (key_event.ctrl() || key_event.super()) &&
+                         (key == XK_z || key == XK_Z || key == XK_y ||
+                          key == XK_v || key == XK_x);
+    bool navigation = !context_->IsComposing() &&
+                      (key == XK_Left || key == XK_Right || key == XK_Up ||
+                       key == XK_Down || key == XK_Home || key == XK_End);
+    if (deletion || external_edit || navigation)
+      context_->InvalidatePrecedingText();
+  }
   ProcessResult ret = kNoop;
   for (auto& processor : processors_) {
     ret = processor->ProcessKeyEvent(key_event);
@@ -108,6 +120,12 @@ bool ConcreteEngine::ProcessKey(const KeyEvent& key_event) {
   }
   // record unhandled keys, eg. spaces, numbers, bksp's.
   context_->commit_history().Push(key_event);
+  // Text entered outside Rime is not a verified continuation of our commits.
+  if (!key_event.release() && !key_event.ctrl() && !key_event.super() &&
+      !key_event.alt() &&
+      ((key_event.keycode() >= 0x20 && key_event.keycode() <= 0x7e) ||
+       key_event.keycode() == XK_Return))
+    context_->InvalidatePrecedingText();
   // post-processing
   for (auto& processor : post_processors_) {
     ret = processor->ProcessKeyEvent(key_event);
@@ -242,16 +260,20 @@ void ConcreteEngine::FormatText(string* text) {
 }
 
 void ConcreteEngine::CommitText(string text) {
+  bool history_was_empty = context_->commit_history().empty();
   context_->commit_history().Push(CommitRecord{"raw", text});
   FormatText(&text);
+  context_->AppendPrecedingText(text, history_was_empty);
   DLOG(INFO) << "committing text: " << text;
   sink_(text);
 }
 
 void ConcreteEngine::OnCommit(Context* ctx) {
+  bool history_was_empty = context_->commit_history().empty();
   context_->commit_history().Push(ctx->composition(), ctx->input());
   string text = ctx->GetCommitText();
   FormatText(&text);
+  context_->AppendPrecedingText(text, history_was_empty);
   DLOG(INFO) << "committing composition: " << text;
   sink_(text);
 }
@@ -286,6 +308,7 @@ void ConcreteEngine::ApplySchema(Schema* schema) {
     return;
   schema_.reset(schema);
   context_->Clear();
+  context_->InvalidatePrecedingText();
   context_->ClearTransientOptions();
   InitializeComponents();
   InitializeOptions();

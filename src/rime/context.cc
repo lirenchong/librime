@@ -6,6 +6,7 @@
 //
 #include <algorithm>
 #include <utility>
+#include <utf8.h>
 #include <rime/candidate.h>
 #include <rime/context.h>
 #include <rime/menu.h>
@@ -298,16 +299,227 @@ bool Context::get_option(const string& name) const {
 }
 
 void Context::set_property(const string& name, const string& value) {
+  if (name == "quality_context_control") {
+    const auto previous = GetPrecedingText();
+    ControlPrecedingText(value);
+    if (previous != GetPrecedingText() && IsComposing())
+      RefreshNonConfirmedComposition();
+    return;
+  }
+  if (name == "quality_context_protocol" || name == "quality_context_state" ||
+      name == "quality_context_result" || name == "quality_context_commit" ||
+      name == "quality_context_identity" || name.find("quality_context/") == 0)
+    return;
   properties_[name] = value;
   property_update_notifier_(this, name);
 }
 
 string Context::get_property(const string& name) const {
+  if (name == "quality_context_protocol")
+    return "2";
+  if (name == "quality_context_state") {
+    auto state = properties_.find("quality_context/state");
+    return state == properties_.end() ? "unbound" : state->second;
+  }
+  if (name == "quality_context_identity" || name == "quality_context_commit") {
+    auto key = name == "quality_context_identity" ? "quality_context/identity"
+                                                  : "quality_context/sequence";
+    auto value = properties_.find(key);
+    return value == properties_.end() ? "" : value->second;
+  }
+  // Internal text never becomes a property notification or C API snapshot.
+  if (name.find("quality_context/") == 0)
+    return string();
   auto it = properties_.find(name);
   if (it != properties_.end())
     return it->second;
   else
     return string();
+}
+
+static string context_tail(const string& text) {
+  if (!utf8::is_valid(text.begin(), text.end()))
+    return string();
+  constexpr size_t kContextCharacters = 128;
+  auto length = utf8::distance(text.begin(), text.end());
+  auto start = text.begin();
+  if (length > kContextCharacters)
+    utf8::advance(start, length - kContextCharacters, text.end());
+  return string(start, text.end());
+}
+
+string Context::GetPrecedingText(const string& composing_prefix) const {
+  // Unmodified hosts retain the original latest-commit behavior. Once a host
+  // opts in, even a rejected request must not reopen that unverified fallback.
+  if (!properties_.count("quality_context/managed"))
+    return composing_prefix.empty() ? commit_history_.latest_text()
+                                    : composing_prefix;
+  auto found = properties_.find("quality_context/tail");
+  auto snapshot = properties_.find("quality_context/snapshot");
+  bool fresh_without_history = snapshot != properties_.end() &&
+                               snapshot->second == "empty_history";
+  // Explicit legacy history.clear() must also stop stale contextual scoring.
+  string tail = get_property("quality_context_state") != "available" ||
+                        (commit_history_.empty() && !fresh_without_history) ||
+                        found == properties_.end()
+                    ? string() : found->second;
+  return context_tail(tail + composing_prefix);
+}
+
+void Context::AppendPrecedingText(const string& text, bool history_was_empty) {
+  if (!properties_.count("quality_context/managed"))
+    return;
+  if (history_was_empty &&
+      properties_["quality_context/snapshot"] != "empty_history")
+    properties_.erase("quality_context/tail");
+  if (get_property("quality_context_state") == "invalid" || text.empty())
+    return;
+  properties_["quality_context/tail"] =
+      context_tail(properties_["quality_context/tail"] + text);
+  properties_.erase("quality_context/snapshot");
+  auto& sequence = properties_["quality_context/sequence"];
+  sequence = std::to_string(sequence.empty() ? 1 : std::stoull(sequence) + 1);
+  properties_["quality_context/pending"] = sequence;
+  if (get_property("quality_context_state") == "available")
+    properties_["quality_context/state"] = "pending";
+}
+
+void Context::InvalidatePrecedingText() {
+  properties_.erase("quality_context/tail");
+  properties_.erase("quality_context/snapshot");
+  properties_.erase("quality_context/pending");
+  properties_.erase("quality_context/ack");
+  properties_["quality_context/state"] = "invalid";
+}
+
+void Context::ControlPrecedingText(const string& request) {
+  // Protocol 2 adds snapshot: the final field is a freshly read, bounded host
+  // prefix, not evidence of persistent field identity. Never store/notify the
+  // request. Native still owns the only retained text window.
+  properties_["quality_context/managed"] = "1";
+  properties_["quality_context_result"] = "invalid_request";
+  vector<string> fields;
+  size_t start = 0;
+  do {
+    auto end = request.find('\t', start);
+    fields.push_back(request.substr(start, end - start));
+    if (end == string::npos)
+      break;
+    start = end + 1;
+    if (fields.size() == 3 && fields[0] == "snapshot") {
+      fields.push_back(request.substr(start));
+      break;
+    }
+  } while (fields.size() <= 4);
+  if (fields.size() != 4) {
+    InvalidatePrecedingText();
+    return;
+  }
+  const auto& action = fields[0];
+  const auto& domain = fields[1];
+  const auto& epoch = fields[2];
+  const auto& evidence = fields[3];
+  auto token_char = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_';
+  };
+  bool valid = !domain.empty() && domain.size() <= 128 &&
+               std::all_of(domain.begin(), domain.end(), token_char) &&
+               !epoch.empty() && epoch.size() <= 20 &&
+               std::all_of(epoch.begin(), epoch.end(), [](unsigned char c) {
+                 return c >= '0' && c <= '9';
+               });
+  if (!valid) {
+    InvalidatePrecedingText();
+    return;
+  }
+  bool same = properties_["quality_context/domain"] == domain &&
+              properties_["quality_context/epoch"] == epoch;
+  auto state = get_property("quality_context_state");
+  if (action == "bind" &&
+      (evidence == "verified" || evidence == "observed" || evidence == "unknown")) {
+    if (same && state == "invalid") {
+      properties_["quality_context_result"] = "invalid_epoch";
+      return;
+    }
+    if (!same) {
+      InvalidatePrecedingText();
+      properties_["quality_context/state"] = "paused";
+      properties_.erase("quality_context/pause");
+    }
+    if (properties_["quality_context/identity"] != evidence)
+      properties_["quality_context/state"] = "paused";
+    properties_["quality_context/domain"] = domain;
+    properties_["quality_context/epoch"] = epoch;
+    properties_["quality_context/identity"] = evidence;
+  } else if (!same) {
+    InvalidatePrecedingText();
+    properties_["quality_context_result"] = "domain_mismatch";
+    return;
+  } else if (action == "snapshot") {
+    if (state == "invalid" ||
+        properties_["quality_context/identity"] == "unknown" ||
+        !properties_["quality_context/pending"].empty() ||
+        evidence.size() > 512 || evidence.find('\0') != string::npos ||
+        !utf8::is_valid(evidence.begin(), evidence.end()) ||
+        context_tail(evidence) != evidence) {
+      InvalidatePrecedingText();
+      return;
+    }
+    // Replace, never append: equal client IDs/carets can refer to another
+    // field or a same-length edit. Only the current observed prefix is valid.
+    properties_["quality_context/tail"] = evidence;
+    properties_["quality_context/snapshot"] =
+        commit_history_.empty() ? "empty_history" : "with_history";
+    properties_["quality_context/state"] = "available";
+    properties_.erase("quality_context/pause");
+    properties_.erase("quality_context/ack");
+  } else if (action == "break" &&
+             (evidence == "edit" || evidence == "movement" ||
+              evidence == "selection" || evidence == "raw_flush" ||
+              evidence == "unknown" || evidence == "schema")) {
+    InvalidatePrecedingText();
+  } else if (action == "pause" &&
+             (evidence == "blur" || evidence == "unverified" ||
+              evidence == "ranges")) {
+    if (state != "invalid")
+      properties_["quality_context/state"] = "paused";
+    properties_["quality_context/pause"] = evidence;
+  } else if (action == "ready" || action == "ack") {
+    auto identity = properties_["quality_context/identity"];
+    if (state == "invalid" || identity == "unknown" || identity.empty()) {
+      properties_["quality_context_result"] = "insufficient_evidence";
+      return;
+    }
+    if (action == "ack") {
+      if (evidence != properties_["quality_context/sequence"] ||
+          evidence.empty() ||
+          (evidence != properties_["quality_context/pending"] &&
+           evidence != properties_["quality_context/ack"])) {
+        InvalidatePrecedingText();
+        properties_["quality_context_result"] = "stale_commit";
+        return;
+      }
+      properties_.erase("quality_context/pending");
+      properties_["quality_context/ack"] = evidence;
+      if (state == "pending")
+        properties_["quality_context/state"] = "available";
+    } else {
+      bool resume = evidence == "resume" && identity == "verified";
+      bool run = evidence == "run" &&
+                 properties_["quality_context/pause"].empty();
+      if ((!resume && !run) || !properties_["quality_context/pending"].empty()) {
+        properties_["quality_context_result"] = "insufficient_evidence";
+        return;
+      }
+      properties_["quality_context/state"] = "available";
+      properties_.erase("quality_context/pause");
+    }
+  } else {
+    InvalidatePrecedingText();
+    return;
+  }
+  properties_["quality_context_result"] = "ok";
 }
 
 void Context::ClearTransientOptions() {

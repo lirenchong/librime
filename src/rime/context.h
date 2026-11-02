@@ -72,6 +72,12 @@ class RIME_DLL Context {
   CommitHistory& commit_history() { return commit_history_; }
   const CommitHistory& commit_history() const { return commit_history_; }
 
+  // Session-local, bounded surface text, separate from legacy commit records.
+  // No additional data members: externally built plugins use Context's layout.
+  string GetPrecedingText(const string& composing_prefix = string()) const;
+  void AppendPrecedingText(const string& text, bool history_was_empty = false);
+  void InvalidatePrecedingText();
+
   void set_option(const string& name, bool value);
   bool get_option(const string& name) const;
   void set_property(const string& name, const string& value);
@@ -97,6 +103,7 @@ class RIME_DLL Context {
 
  private:
   string GetSoftCursor() const;
+  void ControlPrecedingText(const string& request);
 
   string input_;
   size_t caret_pos_ = 0;

@@ -8,6 +8,7 @@
 //
 #include <stack>
 #include <cmath>
+#include <utf8.h>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/range/adaptor/reversed.hpp>
 #include <rime/common.h>
@@ -114,11 +115,13 @@ class ScriptTranslation : public Translation {
                     Poet* poet,
                     const string& input,
                     size_t start,
-                    size_t end_of_input)
+                    size_t end_of_input,
+                    int page_size)
       : translator_(translator),
         poet_(poet),
         start_(start),
         end_of_input_(end_of_input),
+        page_size_(page_size),
         syllabifier_(
             New<ScriptSyllabifier>(translator, corrector, input, start)),
         enable_correction_(corrector) {
@@ -131,21 +134,30 @@ class ScriptTranslation : public Translation {
  protected:
   bool CheckEmpty();
   bool IsNormalSpelling() const;
-  bool PrepareCandidate();
+  bool PrepareCandidate(bool advancing = false);
+  void PrepareInitialCharacters();
+  void PrepareCompletePhrasePair(Dictionary* dict, UserDictionary* user_dict);
   template <class QueryResult>
   void EnrollEntries(map<int, DictEntryList>& entries_by_end_pos,
                      const an<QueryResult>& query_result);
-  an<Sentence> MakeSentence(Dictionary* dict, UserDictionary* user_dict);
+  vector<an<Sentence>> MakeSentences(Dictionary* dict,
+                                    UserDictionary* user_dict);
 
   ScriptTranslator* translator_;
   Poet* poet_;
   size_t start_;
   size_t end_of_input_;
+  int page_size_;
   an<ScriptSyllabifier> syllabifier_;
 
   an<DictEntryCollector> phrase_;
   an<UserDictEntryCollector> user_phrase_;
-  an<Sentence> sentence_;
+  vector<an<Sentence>> sentences_;
+  size_t sentence_index_ = 0;
+  an<Phrase> complete_phrase_pair_;
+  bool show_complete_phrase_pair_ = false;
+  vector<an<Phrase>> initial_characters_;
+  size_t initial_character_index_ = 0;
 
   an<Phrase> candidate_ = nullptr;
   size_t candidate_index_ = 0;
@@ -154,6 +166,8 @@ class ScriptTranslation : public Translation {
     kUserPhrase,
     kSysPhrase,
     kSentence,
+    kCompletePhrasePair,
+    kInitialCharacter,
   };
   CandidateSource candidate_source_ = kUninitialized;
 
@@ -210,7 +224,8 @@ an<Translation> ScriptTranslator::Query(const string& input,
   size_t end_of_input = engine_->context()->input().length();
   // the translator should survive translations it creates
   auto result = New<ScriptTranslation>(this, corrector_.get(), poet_.get(),
-                                       input, segment.start, end_of_input);
+                                       input, segment.start, end_of_input,
+                                       engine_->schema()->page_size());
   if (!result || !result->Evaluate(
                      dict_.get(), enable_user_dict ? user_dict_.get() : NULL)) {
     return nullptr;
@@ -304,9 +319,11 @@ string ScriptTranslator::Spell(const Code& code) {
 }
 
 string ScriptTranslator::GetPrecedingText(size_t start) const {
-  return !contextual_suggestions_ ? string()
-         : start > 0 ? engine_->context()->composition().GetTextBefore(start)
-                     : engine_->context()->commit_history().latest_text();
+  if (!contextual_suggestions_)
+    return string();
+  auto ctx = engine_->context();
+  return ctx->GetPrecedingText(
+      start > 0 ? ctx->composition().GetTextBefore(start) : string());
 }
 
 bool ScriptTranslator::UpdateElements(const CommitEntry& commit_entry) {
@@ -483,10 +500,146 @@ bool ScriptTranslation::Evaluate(Dictionary* dict, UserDictionary* user_dict) {
   // make sentences when there is no exact-matching phrase candidate
   if (has_at_least_two_syllables && !has_reliable_phrase &&
       !has_reliable_user_phrase) {
-    sentence_ = MakeSentence(dict, user_dict);
+    sentences_ = MakeSentences(dict, user_dict);
   }
 
-  return !CheckEmpty();
+  if (CheckEmpty())
+    return false;
+  if (sentences_.empty() && (has_reliable_phrase || has_reliable_user_phrase))
+    PrepareCompletePhrasePair(dict, user_dict);
+  PrepareInitialCharacters();
+  return true;
+}
+
+void ScriptTranslation::PrepareInitialCharacters() {
+  if (page_size_ < 4)
+    return;
+  // Nine-slot menus retain three phrases, one literal, and five characters.
+  // Shorter menus keep their existing phrase/literal space.
+  const int limit = std::max(2, std::min(5, page_size_ - 4));
+  const auto& graph = syllabifier_->syllable_graph();
+  auto first = graph.edges.find(0);
+  if (first == graph.edges.end())
+    return;
+  // Use the longest complete first syllable, never an abbreviation/correction
+  // or an invented character split from a whole phrase.
+  for (const auto& edge : boost::adaptors::reverse(first->second)) {
+    bool normal = std::any_of(edge.second.begin(), edge.second.end(),
+        [](const auto& spelling) {
+          return spelling.second.type == kNormalSpelling &&
+                 !spelling.second.is_correction;
+        });
+    if (!normal)
+      continue;
+    if (edge.first >= graph.interpreted_length)
+      return;  // A single syllable already exposes its characters normally.
+    set<string> seen;
+    auto collect = [&](const auto& entries, const string& type) {
+      if (!entries)
+        return;
+      auto found = entries->find(edge.first);
+      if (found == entries->end())
+        return;
+      auto iter = found->second;
+      for (int n = 0; !iter.exhausted() && initial_characters_.size() < limit &&
+                      n < std::max(limit, translator_->max_homophones());
+           ++n, iter.Next()) {
+        const auto& entry = iter.Peek();
+        if (entry->code.size() != 1 || !entry->IsExactMatch() ||
+            utf8::distance(entry->text.begin(), entry->text.end()) != 1)
+          continue;
+        auto spelling = edge.second.find(entry->code.front());
+        if (spelling == edge.second.end() ||
+            spelling->second.type != kNormalSpelling ||
+            spelling->second.is_correction || !seen.insert(entry->text).second)
+          continue;
+        auto candidate = New<Phrase>(translator_->language(), type, start_,
+                                     start_ + edge.first, entry);
+        candidate->set_quality(std::exp(entry->weight) +
+                               translator_->initial_quality() +
+                               entry->quality_len / (end_of_input_ - start_));
+        initial_characters_.push_back(candidate);
+      }
+    };
+    collect(user_phrase_, "user_phrase");
+    collect(phrase_, "phrase");
+    return;
+  }
+}
+
+static bool is_gender_pair(const string& original, const string& other) {
+  if (original.size() != other.size())
+    return false;
+  size_t pos = 0;
+  while (pos < original.size() && original[pos] == other[pos])
+    ++pos;
+  if (pos == original.size())
+    return false;
+  return ((original.compare(pos, 3, "他") == 0 && other.compare(pos, 3, "她") == 0) ||
+          (original.compare(pos, 3, "她") == 0 && other.compare(pos, 3, "他") == 0)) &&
+         original.compare(pos + 3, string::npos, other, pos + 3, string::npos) == 0;
+}
+
+void ScriptTranslation::PrepareCompletePhrasePair(Dictionary* dict,
+                                                  UserDictionary* user_dict) {
+  if (!PrepareCandidate() || candidate_->end() != end_of_input_ ||
+      !candidate_->entry().IsExactMatch() ||
+      (candidate_->text().find("他") == string::npos &&
+       candidate_->text().find("她") == string::npos))
+    return;
+
+  // First use a real same-reading whole entry. In particular, a predictive
+  // completion with an extra 了 must never stand in for the same sentence.
+  auto find_entry = [&](auto collector) {
+    if (!collector)
+      return;
+    auto found = collector->find(end_of_input_ - start_);
+    if (found == collector->end())
+      return;
+    auto iter = found->second;
+    for (size_t n = 0; n < translator_->max_homophones() && !iter.exhausted();
+         ++n, iter.Next()) {
+      const auto& entry = iter.Peek();
+      if (entry->IsExactMatch() && entry->code == candidate_->code() &&
+          is_gender_pair(candidate_->text(), entry->text)) {
+        complete_phrase_pair_ = New<Phrase>(translator_->language(), "phrase",
+                                            start_, end_of_input_, entry);
+        break;
+      }
+    }
+  };
+  const auto& graph = syllabifier_->syllable_graph();
+  if (user_dict)
+    find_entry(user_dict->Lookup(graph, 0));
+  if (!complete_phrase_pair_)
+    find_entry(dict->Lookup(graph, 0, &translator_->blacklist()));
+
+  // A learned/stored sentence can suppress the composer entirely. Recover its
+  // pair from native sentence paths, without changing its first-place priority.
+  // Do not split short lexical entries such as 其他 or 吉他 for this fallback;
+  // short whole-entry pairs above remain available.
+  if (!complete_phrase_pair_ && candidate_->code().size() > 2) {
+    auto alternatives = MakeSentences(dict, user_dict);
+    auto original = std::find_if(alternatives.begin(), alternatives.end(),
+        [&](const auto& sentence) {
+          return sentence->text() == candidate_->text() &&
+                 sentence->code() == candidate_->code();
+        });
+    if (original != alternatives.end()) {
+      for (const auto& other : alternatives) {
+        if (other->code() != candidate_->code() ||
+            other->word_lengths() != (*original)->word_lengths() ||
+            !is_gender_pair(candidate_->text(), other->text()))
+          continue;
+        // Keep the original lexical segmentation. 其他+人 must not become
+        // 其+她+人 by breaking an existing non-pronominal word.
+        complete_phrase_pair_ = other;
+        break;
+      }
+    }
+  }
+  if (complete_phrase_pair_)
+    complete_phrase_pair_->set_quality(candidate_->quality());
 }
 
 bool ScriptTranslation::Next() {
@@ -500,7 +653,14 @@ bool ScriptTranslation::Next() {
       case kUninitialized:
         break;
       case kSentence:
-        sentence_.reset();
+        ++sentence_index_;
+        break;
+      case kCompletePhrasePair:
+        complete_phrase_pair_.reset();
+        show_complete_phrase_pair_ = false;
+        break;
+      case kInitialCharacter:
+        ++initial_character_index_;
         break;
       case kUserPhrase: {
         UserDictEntryIterator& uter(user_phrase_iter_->second);
@@ -515,12 +675,14 @@ bool ScriptTranslation::Next() {
         }
       } break;
     }
+    if (candidate_index_ == 0 && complete_phrase_pair_)
+      show_complete_phrase_pair_ = true;
     candidate_.reset();
     candidate_source_ = kUninitialized;
     if (enable_correction_) {
       // populate next candidate and skip it if it's a correction beyond max
       // numbers.
-      if (!PrepareCandidate()) {
+      if (!PrepareCandidate(true)) {
         break;
       }
     }
@@ -567,15 +729,30 @@ inline static bool prefer_user_phrase(
          (user_phrase_weight == sys_phrase_weight && compare_on_tie());
 }
 
-bool ScriptTranslation::PrepareCandidate() {
-  if (exhausted()) {
+bool ScriptTranslation::PrepareCandidate(bool advancing) {
+  if (CheckEmpty()) {
     candidate_source_ = kUninitialized;
     candidate_ = nullptr;
     return false;
   }
-  if (sentence_) {
+  if (show_complete_phrase_pair_) {
+    candidate_source_ = kCompletePhrasePair;
+    candidate_ = complete_phrase_pair_;
+    return true;
+  }
+  // Keep three leading whole phrases, then up to five initial characters.
+  // Smaller pages reserve at least two characters without losing the first.
+  // DistinctTranslation suppresses the later natural copies of these entries.
+  if (candidate_index_ + (advancing ? 1 : 0) >=
+          static_cast<size_t>(std::min(3, page_size_ - 3)) &&
+      initial_character_index_ < initial_characters_.size()) {
+    candidate_source_ = kInitialCharacter;
+    candidate_ = initial_characters_[initial_character_index_];
+    return true;
+  }
+  if (sentence_index_ < sentences_.size()) {
     candidate_source_ = kSentence;
-    candidate_ = sentence_;
+    candidate_ = sentences_[sentence_index_];
     return true;
   }
   const size_t full_code_length = end_of_input_ - start_;
@@ -647,7 +824,13 @@ bool ScriptTranslation::PrepareCandidate() {
 }
 
 bool ScriptTranslation::CheckEmpty() {
-  set_exhausted((!phrase_ || phrase_iter_ == phrase_->rend()) &&
+  // Dictionary exclusions can empty a length bucket. Skip it before exposing
+  // the translation to wrappers that require a non-null Peek unless exhausted.
+  while (phrase_ && phrase_iter_ != phrase_->rend() &&
+         phrase_iter_->second.exhausted())
+    ++phrase_iter_;
+  set_exhausted(!complete_phrase_pair_ && sentence_index_ >= sentences_.size() &&
+                (!phrase_ || phrase_iter_ == phrase_->rend()) &&
                 (!user_phrase_ || user_phrase_iter_ == user_phrase_->rend()));
   return exhausted();
 }
@@ -669,8 +852,8 @@ void ScriptTranslation::EnrollEntries(
   }
 }
 
-an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
-                                             UserDictionary* user_dict) {
+vector<an<Sentence>> ScriptTranslation::MakeSentences(
+    Dictionary* dict, UserDictionary* user_dict) {
   const int kMaxSyllablesForUserPhraseQuery = 5;
   const auto& syllable_graph = syllabifier_->syllable_graph();
   WordGraph graph;
@@ -685,14 +868,13 @@ an<Sentence> ScriptTranslation::MakeSentence(Dictionary* dict,
     EnrollEntries(same_start_pos, dict->Lookup(syllable_graph, x.first,
                                                &translator_->blacklist()));
   }
-  if (auto sentence =
-          poet_->MakeSentence(graph, syllable_graph.interpreted_length,
-                              translator_->GetPrecedingText(start_))) {
+  auto sentences = poet_->MakeSentences(graph, syllable_graph.interpreted_length,
+                                        translator_->GetPrecedingText(start_));
+  for (const auto& sentence : sentences) {
     sentence->Offset(start_);
     sentence->set_syllabifier(syllabifier_);
-    return sentence;
   }
-  return nullptr;
+  return sentences;
 }
 
 }  // namespace rime

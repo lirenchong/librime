@@ -1,0 +1,10 @@
+{
+  "name": "Synthetic sentence-ranking conversion",
+  "segmentation": {
+    "type": "mmseg",
+    "dict": {"type": "text", "file": "characters.txt"}
+  },
+  "conversion_chain": [
+    {"dict": {"type": "text", "file": "characters.txt"}}
+  ]
+}
