@@ -234,6 +234,33 @@ TEST(RimeCompositionQualityTest, HomophonePrefixKeepsNativeCodesAndExistingChoic
   ASSERT_GE(sentences.size(), 2);
   EXPECT_EQ("为他保存文件", sentences[0]->text());
   EXPECT_EQ("为她保存文件", sentences[1]->text());
+  // The prefix can sit inside a stored phrase. 请再 and 请在 share a code;
+  // after two more words the beam merges both histories, so 请再 must come
+  // back as the paired reading. Unrelated single-character changes do not.
+  graph.clear();
+  add(0, 4, "请在", {1, 2}, -1);
+  add(0, 4, "请再", {1, 2}, -4);
+  add(0, 4, "清在", {1, 2}, -5);
+  add(4, 8, "保存", {3, 4}, -1);
+  add(8, 12, "一次", {5, 6}, -1);
+  sentences = poet.MakeSentences(graph, 12, "");
+  ASSERT_GE(sentences.size(), 2);
+  EXPECT_EQ("请在保存一次", sentences[0]->text());
+  EXPECT_EQ("请再保存一次", sentences[1]->text());
+  EXPECT_EQ(sentences[0]->code(), sentences[1]->code());
+  for (const auto& sentence : sentences)
+    EXPECT_NE("清在保存一次", sentence->text());
+  // A prefix at the start of a stored phrase does not modify the next word.
+  graph.clear();
+  add(0, 4, "夜晚", {1, 2}, -1);
+  add(0, 4, "也晚", {1, 2}, -4);
+  add(4, 6, "的", {3}, -1);
+  add(6, 10, "灯光", {4, 5}, -1);
+  sentences = poet.MakeSentences(graph, 10, "");
+  ASSERT_FALSE(sentences.empty());
+  EXPECT_EQ("夜晚的灯光", sentences[0]->text());
+  for (const auto& sentence : sentences)
+    EXPECT_NE("也晚的灯光", sentence->text());
 }
 
 TEST(RimeCompositionQualityTest, LegacyHostKeepsExistingContextUntilOptIn) {

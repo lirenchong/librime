@@ -200,6 +200,30 @@ static double EvaluateEdge(const string& context,
   return entry.weight + std::max(inner, std::min(rear, tail));
 }
 
+// True when a same-code entry differs from the original only in its last
+// character, and that character is a prefix function word replacing a
+// non-prefix one: 为→未, or within a stored phrase 请在→请再. The beam keeps
+// only the last two words, so 请再|保存|一次 merges into 请在|保存|一次 and
+// must be offered again. A swap at the start of a phrase (夜晚→也晚) is not a
+// prefix of the following word and is not offered.
+static bool SwapsInPrefix(const DictEntry& original, const DictEntry& entry) {
+  constexpr unsigned kPrefixRoles = kNegation | kAspect | kFrequency | kScope;
+  const auto length =
+      utf8::distance(original.text.begin(), original.text.end());
+  if (original.code.size() != static_cast<size_t>(length) ||
+      utf8::distance(entry.text.begin(), entry.text.end()) != length)
+    return false;
+  auto a = original.text.end(), b = entry.text.end();
+  utf8::prior(a, original.text.begin());
+  utf8::prior(b, entry.text.begin());
+  if (original.text.compare(0, a - original.text.begin(), entry.text, 0,
+                            b - entry.text.begin()) != 0)
+    return false;
+  const auto from = FunctionWordRoles(string(a, original.text.end()));
+  const auto to = FunctionWordRoles(string(b, entry.text.end()));
+  return (to & kBeforePhrase) && (to & kPrefixRoles) && !(from & kPrefixRoles);
+}
+
 inline static Grammar* create_grammar(Config* config) {
   if (auto* grammar = Grammar::Require("grammar")) {
     return grammar->Create(config);
@@ -473,15 +497,9 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
                     break;
                 }
               }
-              constexpr unsigned kPrefixRoles =
-                  kNegation | kAspect | kFrequency | kScope;
-              if (pass == 1 && original.code.size() == 1 &&
-                  utf8::distance(original.text.begin(), original.text.end()) ==
-                      1 &&
-                  utf8::distance(entry->text.begin(), entry->text.end()) == 1 &&
-                  (FunctionWordRoles(entry->text) & kBeforePhrase) &&
-                  (FunctionWordRoles(entry->text) & kPrefixRoles) &&
-                  !(FunctionWordRoles(original.text) & kPrefixRoles)) {
+              // Inside a longer phrase the prefix must precede another word.
+              if (pass == 1 && SwapsInPrefix(original, *entry) &&
+                  (original.code.size() == 1 || i + 1 < components.size())) {
                 counterpart = std::none_of(
                     sentences.begin(), sentences.end(),
                     [&](const an<Sentence>& other) {
