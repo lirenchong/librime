@@ -661,3 +661,47 @@ TEST(RimeCompositionQualityTest, SentenceEndingBonusNeedsPlausibleBoundary) {
               poet.MakeSentence(graph, 10, "")->text());
   }
 }
+
+TEST(RimeCompositionQualityTest, ScriptVariantsDeferredWithoutDroppingDistinctGlyphs) {
+  // Uses the tiny poet/opencc/s2t.json fixture (块 -> 塊). Script-equivalent
+  // forms must not crowd out distinct readings in slots 1..2, yet the distinct
+  // raw glyph (一塊糖) must remain available when Traditional display is active.
+  auto& deployer = Service::instance().deployer();
+  struct Restore {
+    Deployer& deployer;
+    path user, shared;
+    ~Restore() {
+      deployer.user_data_dir = user;
+      deployer.shared_data_dir = shared;
+    }
+  } restore{deployer, deployer.user_data_dir, deployer.shared_data_dir};
+  deployer.user_data_dir = deployer.shared_data_dir = path("poet");
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&](int start, int end, const string& text, int code,
+                 double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.push_back(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  add(0, 4, "一块", 1, -1);
+  add(0, 4, "一塊", 1, -1.5);
+  add(0, 4, "伊快", 1, -3);
+  add(4, 6, "糖", 2, -1);
+  add(4, 6, "汤", 2, -2);
+  auto sentences = poet.MakeSentences(graph, 6, "");
+  ASSERT_GE(sentences.size(), 3);
+  EXPECT_EQ("一块糖", sentences[0]->text());
+  // Distinct canonical reading takes slot 2 ahead of the script variant.
+  EXPECT_EQ("一块汤", sentences[1]->text());
+  bool found_trad_glyph = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "一塊糖") {
+      found_trad_glyph = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_trad_glyph);
+}

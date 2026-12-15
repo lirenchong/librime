@@ -15,6 +15,10 @@
 #include <rime/gear/translator_commons.h>
 #include <rime/gear/contextual_translation.h>
 
+namespace opencc {
+class SimpleConverter;
+}
+
 namespace rime {
 
 using WordGraph = map<int, map<int, DictEntryList>>;
@@ -75,6 +79,8 @@ class Poet {
   const Language* language_;
   the<Grammar> grammar_;
   Compare compare_;
+  const opencc::SimpleConverter* converter_ = nullptr;
+  mutable hash_map<string, string> s2t_cache_;
 };
 
 }  // namespace rime

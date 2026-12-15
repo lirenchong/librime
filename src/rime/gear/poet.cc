@@ -38,7 +38,10 @@ struct Line {
 
   bool empty() const { return !predecessor && !entry; }
 
-  string last_word() const { return entry ? entry->text : string(); }
+  const string& last_word() const {
+    static const string kEmpty;
+    return entry ? entry->text : kEmpty;
+  }
 
   struct Components {
     vector<const Line*> lines;
@@ -166,19 +169,9 @@ static const string& CachedCanonicalWord(
   auto it = cache.find(word);
   if (it != cache.end())
     return it->second;
+  if (cache.size() >= 4096)
+    cache.clear();
   return cache.emplace(word, converter->Convert(word)).first->second;
-}
-
-static string CanonicalSentenceText(const Sentence& sentence,
-                                    const opencc::SimpleConverter* converter,
-                                    hash_map<string, string>& cache) {
-  if (!converter)
-    return sentence.text();
-  string canon;
-  canon.reserve(sentence.text().size());
-  for (const auto& part : sentence.components())
-    canon += CachedCanonicalWord(part.text, converter, cache);
-  return canon;
 }
 
 // Octagram rewards a sentence-final word by how often that word alone ends a
@@ -192,7 +185,9 @@ static double EvaluateEdge(const string& context,
                            const DictEntry& entry,
                            bool is_rear,
                            Grammar* grammar,
-                           const string& last_word) {
+                           const string& last_word,
+                           const opencc::SimpleConverter* converter,
+                           hash_map<string, string>& s2t_cache) {
   const double score = Grammar::Evaluate(context, entry.text, entry.weight,
                                          is_rear, grammar);
   const string& word = entry.text;
@@ -218,7 +213,6 @@ static double EvaluateEdge(const string& context,
   const double inner = grammar->Query(context, word, false);
   if (rear <= inner)
     return score;  // the end bonus did not decide this edge
-  const auto* converter = TraditionalConverter();
   if (!converter)
     return score;
   if (!aspect) {
@@ -227,10 +221,12 @@ static double EvaluateEdge(const string& context,
     const string previous(last, context.end());
     // An empty context returns the grammar's "no collocation" value.
     const double unseen = grammar->Query(string(), word, false);
-    for (const auto& form : {previous, converter->Convert(previous)}) {
-      if (grammar->Query(form, word, false) > unseen)
-        return score;
-    }
+    if (grammar->Query(previous, word, false) > unseen)
+      return score;
+    const string& converted =
+        CachedCanonicalWord(previous, converter, s2t_cache);
+    if (converted != previous && grammar->Query(converted, word, false) > unseen)
+      return score;
   }
   // The model's own back-off for "$" after the real tail, e.g. 维修服$.
   const double tail = grammar->Query(context + word, "$", false);
@@ -271,7 +267,8 @@ inline static Grammar* create_grammar(Config* config) {
 Poet::Poet(const Language* language, Config* config, Compare compare)
     : language_(language),
       grammar_(create_grammar(config)),
-      compare_(compare) {}
+      compare_(compare),
+      converter_(TraditionalConverter()) {}
 
 Poet::~Poet() {}
 
@@ -376,8 +373,9 @@ struct BeamSearch {
     // Keep the top two distinct canonical readings, then preserve lexical
     // breadth across up to kMaxLineCandidates distinct canonical endings, and
     // retain runner-up prefixes for those endings (e.g. 别听瞎扯 beside
-    // 别停瞎扯) without letting script variants or alternative segmentations
-    // of the same text consume slots.
+    // 别停瞎扯). Script variants that differ in raw glyph (e.g. 后滿 beside
+    // 後滿, 把他打開 beside 把他打开) are deferred rather than discarded so
+    // Traditional display retains distinct glyphs without starving recall.
     vector<const Line*> ranked;
     ranked.reserve(final_state.size());
     for (const auto& item : final_state)
@@ -386,76 +384,119 @@ struct BeamSearch {
               [&](const Line* a, const Line* b) { return compare(*b, *a); });
     vector<const Line*> result;
     result.reserve(kMaxFinalLines);
-    set<string> raw_texts;
-    set<string> canon_texts;
+    hash_set<string> raw_texts;
+    hash_set<string> canon_texts;
     hash_map<string, int> ending_counts;
-    struct LineKey {
-      bool ready = false;
-      string raw;
-      string canon;
-      string end_key;
-    };
-    vector<LineKey> keys(ranked.size());
-    auto key_of = [&](size_t idx) -> const LineKey& {
-      auto& k = keys[idx];
-      if (!k.ready) {
-        const auto* line = ranked[idx];
-        for (const auto* component : line->components()) {
-          const string& word = component->last_word();
-          k.raw += word;
-          k.canon += CachedCanonicalWord(word, converter, canon_word_cache);
-        }
-        k.end_key =
-            CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
-        k.ready = true;
+    vector<size_t> deferred_raw_variants;
+    auto build_texts = [&](const Line* line, string& raw, string& canon) {
+      raw.clear();
+      canon.clear();
+      for (const auto* component : line->components()) {
+        const string& word = component->last_word();
+        raw += word;
+        if (converter)
+          canon += CachedCanonicalWord(word, converter, canon_word_cache);
       }
-      return k;
+      if (!converter)
+        canon = raw;
     };
-    auto accept = [&](size_t idx) {
-      const auto& k = key_of(idx);
+    auto accept = [&](size_t idx, const string& raw, const string& canon,
+                      const string& end_key) {
       result.push_back(ranked[idx]);
-      raw_texts.insert(k.raw);
-      canon_texts.insert(k.canon);
-      ++ending_counts[k.end_key];
+      raw_texts.insert(raw);
+      canon_texts.insert(canon);
+      ++ending_counts[end_key];
     };
-    // Pass 1: strongest two distinct canonical readings.
+    string raw;
+    string canon;
+    // Pass 1: strongest two distinct canonical readings. Defer top raw-distinct
+    // script variants (e.g. 后滿, 把他打開, 別停下車) so Traditional display
+    // does not lose them.
     for (size_t idx = 0; idx < ranked.size() && result.size() < 2; ++idx) {
-      const auto& k = key_of(idx);
-      if (!raw_texts.count(k.raw) && !canon_texts.count(k.canon)) {
-        accept(idx);
+      const auto* line = ranked[idx];
+      build_texts(line, raw, canon);
+      if (raw_texts.count(raw))
+        continue;
+      if (canon_texts.count(canon)) {
+        if (deferred_raw_variants.size() < 2)
+          deferred_raw_variants.push_back(idx);
+        continue;
       }
+      const string& end_key =
+          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
+      accept(idx, raw, canon, end_key);
     }
     // Pass 2: best reading for up to kMaxLineCandidates distinct endings.
+    // Filter by ending key first to avoid constructing full strings for most
+    // lines in final_state.
     for (size_t idx = 0;
          idx < ranked.size() && ending_counts.size() < kMaxLineCandidates &&
          result.size() < kMaxFinalLines;
          ++idx) {
-      const auto& k = key_of(idx);
-      if (raw_texts.count(k.raw) || canon_texts.count(k.canon))
+      const auto* line = ranked[idx];
+      const string& end_key =
+          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
+      if (ending_counts.find(end_key) != ending_counts.end())
         continue;
-      if (ending_counts.find(k.end_key) == ending_counts.end()) {
-        accept(idx);
-      }
+      build_texts(line, raw, canon);
+      if (raw_texts.count(raw) || canon_texts.count(canon))
+        continue;
+      accept(idx, raw, canon, end_key);
     }
-    // Pass 3: runner-up prefix for each already-selected ending.
-    for (size_t idx = 0; idx < ranked.size() && result.size() < kMaxFinalLines;
-         ++idx) {
-      const auto& k = key_of(idx);
-      if (raw_texts.count(k.raw) || canon_texts.count(k.canon))
-        continue;
-      auto it = ending_counts.find(k.end_key);
-      if (it != ending_counts.end() && it->second < 2) {
-        accept(idx);
-      }
+    // Pass 3: runner-up prefix for each already-selected ending. Reserve up to
+    // two trailing slots when top raw-distinct script variants were deferred.
+    const size_t canonical_limit =
+        kMaxFinalLines - std::min<size_t>(deferred_raw_variants.size(), 2);
+    size_t remaining_runner_ups = 0;
+    for (const auto& kv : ending_counts) {
+      if (kv.second < 2)
+        ++remaining_runner_ups;
     }
-    // Pass 4: additional distinct canonical prefixes for selected endings.
-    for (size_t idx = 0; idx < ranked.size() && result.size() < kMaxFinalLines;
+    for (size_t idx = 0;
+         idx < ranked.size() && result.size() < canonical_limit &&
+         remaining_runner_ups > 0;
          ++idx) {
-      const auto& k = key_of(idx);
-      if (raw_texts.count(k.raw) || canon_texts.count(k.canon))
+      const auto* line = ranked[idx];
+      const string& end_key =
+          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
+      auto it = ending_counts.find(end_key);
+      if (it == ending_counts.end() || it->second >= 2)
         continue;
-      if (ending_counts.find(k.end_key) != ending_counts.end()) {
-        accept(idx);
+      build_texts(line, raw, canon);
+      if (raw_texts.count(raw))
+        continue;
+      if (canon_texts.count(canon)) {
+        if (idx < 8 && deferred_raw_variants.size() < 2)
+          deferred_raw_variants.push_back(idx);
+        continue;
+      }
+      accept(idx, raw, canon, end_key);
+      --remaining_runner_ups;
+    }
+    // Pass 4: append deferred raw-distinct script variants (for Traditional
+    // display) in spare slots without adding new endings or crowding Pass 1-3.
+    for (size_t idx : deferred_raw_variants) {
+      if (result.size() >= kMaxFinalLines)
+        break;
+      const auto* line = ranked[idx];
+      raw = LineText(line);
+      if (raw_texts.insert(raw).second)
+        result.push_back(line);
+    }
+    // When few endings exist (e.g. a single ending with three distinct prefixes
+    // such as 我和她说了 / 我和他说了 / 我和它说了), fill spare primary slots up
+    // to kMaxLineCandidates for already-selected endings.
+    if (result.size() < kMaxLineCandidates) {
+      for (size_t idx = 0;
+           idx < ranked.size() && result.size() < kMaxLineCandidates; ++idx) {
+        const auto* line = ranked[idx];
+        const string& end_key =
+            CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
+        if (ending_counts.find(end_key) == ending_counts.end())
+          continue;
+        raw = LineText(line);
+        if (raw_texts.insert(raw).second)
+          result.push_back(line);
       }
     }
     return result;
@@ -490,7 +531,6 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
     const WordGraph& graph,
     size_t total_length,
     const string& preceding_text) {
-  const auto* converter = TraditionalConverter();
   map<int, typename Strategy::State> states;
   Strategy::Initiate(states[0]);
   for (const auto& sv : graph) {
@@ -515,7 +555,8 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
               candidate.empty() ? preceding_text : candidate.context();
           double weight = candidate.weight +
                           EvaluateEdge(context, *entry, is_rear, grammar_.get(),
-                                       candidate.last_word());
+                                       candidate.last_word(), converter_,
+                                       s2t_cache_);
           Line new_line{&candidate, entry.get(), end_pos, weight};
           Line& best = Strategy::BestLineToUpdate(target_state, new_line);
           if (best.empty() || compare_(best, new_line)) {
@@ -533,10 +574,10 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
   if (found == states.end() || found->second.empty())
     return {};
   vector<an<Sentence>> sentences;
-  set<string> texts;
-  hash_map<string, string> canon_word_cache;
+  vector<vector<double>> cumulative_weights;
+  hash_set<string> texts;
   auto lines =
-      Strategy::FinalLines(found->second, compare_, converter, canon_word_cache);
+      Strategy::FinalLines(found->second, compare_, converter_, s2t_cache_);
   // Keep the model's first choice and its score unchanged. Within the retained
   // paths, offer a compositional alternative in the second slot rather than
   // filling the first slots with one lexical segmentation. This is candidate
@@ -550,60 +591,86 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
     if (alternative != lines.end())
       std::rotate(lines.begin() + 1, alternative, alternative + 1);
   }
+  sentences.reserve(lines.size());
+  cumulative_weights.reserve(lines.size());
   for (const auto* line : lines) {
     auto sentence = New<Sentence>(language_);
+    vector<double> weights;
     for (const auto* c : line->components()) {
-      if (c->entry)
+      if (c->entry) {
         sentence->Extend(*c->entry, c->end_pos, c->weight);
+        weights.push_back(c->weight);
+      }
     }
-    if (texts.insert(sentence->text()).second)
+    if (texts.insert(sentence->text()).second) {
       sentences.push_back(sentence);
+      cumulative_weights.push_back(std::move(weights));
+    }
   }
   constexpr size_t kMaxSentences = BeamSearch::kMaxFinalLines;
-  auto build_alternative = [&](const an<Sentence>& sentence, size_t replace_idx,
+  // Replacing component replace_idx can only affect the two-word grammar
+  // context of edges [replace_idx, replace_idx + 2]. Reuse exact original
+  // cumulative weights before replace_idx and exact edge deltas after
+  // replace_idx + 2 so long sentences avoid redundant grammar queries.
+  auto build_alternative = [&](size_t s_idx, size_t replace_idx,
                                const DictEntry& replacement) {
+    const auto& sentence = sentences[s_idx];
     const auto& components = sentence->components();
+    const auto& orig_weights = cumulative_weights[s_idx];
     auto alternative = New<Sentence>(language_);
-    vector<string> words;
-    words.reserve(components.size());
     double weight = 0;
     size_t position = 0;
+    const size_t recompute_end =
+        std::min(components.size(), replace_idx + 3);
     for (size_t j = 0; j < components.size(); ++j) {
       const auto& part = j == replace_idx ? replacement : components[j];
-      string context = words.empty() ? preceding_text : words.back();
-      if (words.size() > 1)
-        context = words[words.size() - 2] + context;
       position += sentence->word_lengths()[j];
-      weight += EvaluateEdge(context, part, position == total_length,
-                             grammar_.get(),
-                             words.empty() ? string() : words.back());
+      if (j < replace_idx) {
+        weight = orig_weights[j];
+      } else if (j < recompute_end) {
+        const string& prev1 =
+            j == 0 ? preceding_text
+                   : (j - 1 == replace_idx ? replacement.text
+                                           : components[j - 1].text);
+        string context = prev1;
+        if (j > 1) {
+          const string& prev2 = j - 2 == replace_idx ? replacement.text
+                                                     : components[j - 2].text;
+          context = prev2 + prev1;
+        }
+        const string& last_word =
+            j == 0 ? string()
+                   : (j - 1 == replace_idx ? replacement.text
+                                           : components[j - 1].text);
+        weight += EvaluateEdge(context, part, position == total_length,
+                               grammar_.get(), last_word, converter_,
+                               s2t_cache_);
+      } else {
+        weight += orig_weights[j] - orig_weights[j - 1];
+      }
       alternative->Extend(part, position, weight);
-      words.push_back(part.text);
     }
     return alternative;
   };
   // The beam merges lines with equal two-word context; 他/她/它 or prefix
   // function words earlier in a sentence can therefore disappear even when
   // dictionary edges exist. Offer dictionary-backed native Sentence variants
-  // beside each base result using real entries/codes and unchanged grammar
+  // beside top base results using real entries/codes and unchanged grammar
   // scores.
   vector<an<Sentence>> paired;
+  paired.reserve(std::min(kMaxSentences, sentences.size() + 4));
   vector<an<Sentence>> deferred;
   vector<vector<an<Sentence>>> deferred_after(sentences.size());
   texts.clear();
-  set<string> canon_texts;
   auto emit = [&](const an<Sentence>& candidate) {
     if (paired.size() >= kMaxSentences)
       return false;
-    string canon =
-        CanonicalSentenceText(*candidate, converter, canon_word_cache);
-    if (texts.count(candidate->text()) || canon_texts.count(canon))
+    if (!texts.insert(candidate->text()).second)
       return false;
-    texts.insert(candidate->text());
-    canon_texts.insert(std::move(canon));
     paired.push_back(candidate);
     return true;
   };
+  size_t paired_sources = 0;
   for (size_t s_idx = 0; s_idx < sentences.size(); ++s_idx) {
     const auto& sentence = sentences[s_idx];
     emit(sentence);
@@ -612,9 +679,9 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
     }
     if (paired.size() == kMaxSentences)
       break;
-    // Only synthesize paired pronoun/prefix counterparts for the primary beam
-    // slots (up to kMaxLineCandidates), keeping runner-up lines lightweight.
-    if (s_idx >= BeamSearch::kMaxLineCandidates)
+    // Synthesize paired pronoun/prefix counterparts only for leading base
+    // sentences (up to 4 scanned, at most 3 paired), matching baseline cost.
+    if (s_idx >= 4 || paired_sources >= 3)
       continue;
     bool added = false;
     const auto& components = sentence->components();
@@ -625,12 +692,38 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
       for (size_t i = 0; i < components.size() && !added; ++i) {
         size_t end = start + sentence->word_lengths()[i];
         const auto& original = components[i];
+        if (pass == 0) {
+          if (original.text.find("他") == string::npos &&
+              original.text.find("她") == string::npos &&
+              original.text.find("它") == string::npos) {
+            start = end;
+            continue;
+          }
+        } else {
+          if (original.code.size() != 1 && i + 1 >= components.size()) {
+            start = end;
+            continue;
+          }
+          constexpr unsigned kPrefixRoles =
+              kNegation | kAspect | kFrequency | kScope;
+          if (!original.text.empty()) {
+            auto last = original.text.end();
+            utf8::prior(last, original.text.begin());
+            if (FunctionWordRoles(std::string_view(
+                    &*last, original.text.end() - last)) &
+                kPrefixRoles) {
+              start = end;
+              continue;
+            }
+          }
+        }
         auto vertex = graph.find(start);
         if (vertex != graph.end()) {
           auto edge = vertex->second.find(end);
           if (edge != vertex->second.end()) {
             if (pass == 0) {
-              for (const auto& from : {string("他"), string("她"), string("它")}) {
+              static const string kPronouns[3] = {"他", "她", "它"};
+              for (const auto& from : kPronouns) {
                 for (size_t pos = original.text.find(from);
                      pos != string::npos && !added;
                      pos = original.text.find(from, pos + from.size())) {
@@ -645,19 +738,20 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
                     }
                     return nullptr;
                   };
-                  const DictEntry* he = find_same_code("他");
-                  const DictEntry* she = find_same_code("她");
-                  const DictEntry* it = find_same_code("它");
+                  const DictEntry* he = find_same_code(kPronouns[0]);
+                  const DictEntry* she = find_same_code(kPronouns[1]);
+                  const DictEntry* it = find_same_code(kPronouns[2]);
                   // Require both 他 and 她 with the same code on this edge to
                   // treat it as a genuine 3rd-person pronoun slot (so lexical
                   // compounds like 其他/吉他 are never rewritten).
-                  if (from == "他" || from == "她") {
-                    const DictEntry* human_other = from == "他" ? she : he;
+                  if (from == kPronouns[0] || from == kPronouns[1]) {
+                    const DictEntry* human_other =
+                        from == kPronouns[0] ? she : he;
                     if (!human_other)
                       continue;
-                    emit(build_alternative(sentence, i, *human_other));
+                    emit(build_alternative(s_idx, i, *human_other));
                     if (it) {
-                      auto it_alt = build_alternative(sentence, i, *it);
+                      auto it_alt = build_alternative(s_idx, i, *it);
                       if (s_idx < 2)
                         emit(it_alt);
                       else
@@ -665,11 +759,11 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
                     }
                     added = true;
                   } else if (he && she) {
-                    emit(build_alternative(sentence, i, *he));
+                    emit(build_alternative(s_idx, i, *he));
                     if (s_idx < 2)
-                      emit(build_alternative(sentence, i, *she));
+                      emit(build_alternative(s_idx, i, *she));
                     else
-                      deferred.push_back(build_alternative(sentence, i, *she));
+                      deferred.push_back(build_alternative(s_idx, i, *she));
                     added = true;
                   }
                 }
@@ -680,11 +774,9 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
               for (const auto& entry : edge->second) {
                 if (entry->code != original.code || entry->text == original.text)
                   continue;
-                // Inside a longer phrase the prefix must precede another word.
-                if (!SwapsInPrefix(original, *entry) ||
-                    (original.code.size() != 1 && i + 1 >= components.size()))
+                if (!SwapsInPrefix(original, *entry))
                   continue;
-                auto alternative = build_alternative(sentence, i, *entry);
+                auto alternative = build_alternative(s_idx, i, *entry);
                 // If the immediately following base sentence already offers
                 // this prefix inside a compound (e.g. 未退+出 right after
                 // 为+推出), defer the swapped alternative right after it so
@@ -720,6 +812,8 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
         start = end;
       }
     }
+    if (added)
+      ++paired_sources;
     if (paired.size() == kMaxSentences)
       break;
   }
