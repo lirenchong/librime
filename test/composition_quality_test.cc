@@ -705,3 +705,126 @@ TEST(RimeCompositionQualityTest, ScriptVariantsDeferredWithoutDroppingDistinctGl
   }
   EXPECT_TRUE(found_trad_glyph);
 }
+
+TEST(RimeCompositionQualityTest, CanonicalWordCacheClearBoundaryStaysMemorySafe) {
+  // Drive Poet's 4096-entry s2t_cache_ directly across its clear() boundary
+  // mid-FinalLines (both Pass 2 and Pass 3) using heap-allocated (>24 byte)
+  // strings so ASan deterministically catches any dangling reference.
+  auto& deployer = Service::instance().deployer();
+  struct Restore {
+    Deployer& deployer;
+    path user, shared;
+    ~Restore() {
+      deployer.user_data_dir = user;
+      deployer.shared_data_dir = shared;
+    }
+  } restore{deployer, deployer.user_data_dir, deployer.shared_data_dir};
+  deployer.user_data_dir = deployer.shared_data_dir = path("poet");
+  Poet poet(nullptr, nullptr);
+  auto add = [](WordGraph& graph, int start, int end, const string& text,
+                int code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.push_back(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  // Each batch inserts ~7 distinct prefixes and ~7 distinct suffixes (~14 new
+  // cache entries per call). Run 320 calls (>4400 entries) so clear() triggers
+  // right inside FinalLines Pass 2 and Pass 3 across multiple batches.
+  for (int batch = 0; batch < 320; ++batch) {
+    WordGraph graph;
+    for (int p = 0; p < 3; ++p) {
+      add(graph, 0, 2,
+          "long_heap_prefix_token_padding_" + std::to_string(batch) + "_" +
+              std::to_string(p),
+          1, -1.0 - p);
+    }
+    for (int e = 0; e < 7; ++e) {
+      add(graph, 2, 4,
+          "long_heap_ending_token_padding_" + std::to_string(batch) + "_" +
+              std::to_string(e),
+          2 + e, -1.0 - e);
+    }
+    auto sentences = poet.MakeSentences(graph, 4, "");
+    ASSERT_EQ(14, sentences.size());
+    EXPECT_EQ("long_heap_prefix_token_padding_" + std::to_string(batch) +
+                  "_0long_heap_ending_token_padding_" + std::to_string(batch) +
+                  "_0",
+              sentences[0]->text());
+  }
+}
+
+TEST(RimeCompositionQualityTest, OldPoetSurvivesConverterReloadAcrossDataDirSwitch) {
+  // An existing Poet instance must keep its OpenCC converter alive even after
+  // deployer directories change and a new Poet reloads TraditionalConverter().
+  struct ReloadGrammar : Grammar {
+    double Query(const string& context, const string& word, bool rear) override {
+      if (context.empty()) return -12;
+      if (word == "$") return -10;
+      if (context == "塊" && word == "糖") return -1;
+      if (context == "块" && word == "汤") return -1;
+      if (!rear) return -12;
+      if (word == "糖") return -2;
+      if (word == "汤") return -4;
+      return -12;
+    }
+  };
+  struct ReloadComponent : Grammar::Component {
+    Grammar* Create(Config*) override { return new ReloadGrammar; }
+  };
+  auto& deployer = Service::instance().deployer();
+  struct Restore {
+    Deployer& deployer;
+    path user, shared;
+    RimeModule* module;
+    ~Restore() {
+      deployer.user_data_dir = user;
+      deployer.shared_data_dir = shared;
+      Registry::instance().Unregister("grammar");
+      if (module) module->initialize();
+    }
+  } restore{deployer, deployer.user_data_dir, deployer.shared_data_dir,
+            rime_get_api()->find_module("grammar")};
+  Registry::instance().Register("grammar", new ReloadComponent);
+
+  // Create old_poet while poet/opencc/s2t.json is active.
+  deployer.user_data_dir = deployer.shared_data_dir = path("poet");
+  Poet old_poet(nullptr, nullptr);
+
+  // Switch directories away so a new Poet resets the static converter cache.
+  deployer.user_data_dir = deployer.shared_data_dir = path("nonexistent_dir");
+  Poet new_poet(nullptr, nullptr);
+
+  // old_poet must still work cleanly in both EvaluateEdge and FinalLines.
+  WordGraph graph;
+  auto add = [&](int start, int end, const string& text, int code,
+                 double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.push_back(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  add(0, 4, "一块", 1, -1);
+  add(0, 4, "一塊", 1, -1.5);
+  add(4, 6, "糖", 2, -1);
+  add(4, 6, "汤", 2, -1);
+  auto sentences = old_poet.MakeSentences(graph, 6, "");
+  ASSERT_GE(sentences.size(), 2);
+  EXPECT_EQ("一块糖", sentences[0]->text());
+  EXPECT_EQ("一块汤", sentences[1]->text());
+  bool found_trad = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "一塊糖") {
+      found_trad = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_trad);
+
+  // Switching back and creating another Poet also reloads cleanly.
+  deployer.user_data_dir = deployer.shared_data_dir = path("poet");
+  Poet reloaded_poet(nullptr, nullptr);
+  EXPECT_EQ("一块糖", reloaded_poet.MakeSentence(graph, 6, "")->text());
+}

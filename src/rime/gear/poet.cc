@@ -131,17 +131,19 @@ const Line Line::kEmpty{nullptr, nullptr, 0, 0.0};
 // The grammar is usually Traditional while many dictionary phrases are
 // Simplified. Used only for boundary evidence and script-equivalent slot
 // accounting; it never changes a score input or the displayed text.
-static const opencc::SimpleConverter* TraditionalConverter() {
+// Return a shared reference so existing Poet instances stay valid even if
+// data directories change and reload a new converter.
+static an<const opencc::SimpleConverter> TraditionalConverter() {
   static std::mutex mutex;
   static path loaded_user_dir;
   static path loaded_shared_dir;
   static bool initialized = false;
-  static the<opencc::SimpleConverter> converter;
+  static an<const opencc::SimpleConverter> converter;
   const auto& deployer = Service::instance().deployer();
   std::lock_guard<std::mutex> lock(mutex);
   if (initialized && loaded_user_dir == deployer.user_data_dir &&
       loaded_shared_dir == deployer.shared_data_dir) {
-    return converter.get();
+    return converter;
   }
   initialized = true;
   loaded_user_dir = deployer.user_data_dir;
@@ -151,13 +153,14 @@ static const opencc::SimpleConverter* TraditionalConverter() {
     auto config = (dir / "opencc") / "s2t.json";
     if (std::filesystem::exists(config)) {
       try {
-        converter = std::make_unique<opencc::SimpleConverter>(config.u8string());
+        converter =
+            std::make_shared<const opencc::SimpleConverter>(config.u8string());
         break;
       } catch (...) {
       }
     }
   }
-  return converter.get();
+  return converter;
 }
 
 static const string& CachedCanonicalWord(
@@ -422,26 +425,29 @@ struct BeamSearch {
           deferred_raw_variants.push_back(idx);
         continue;
       }
-      const string& end_key =
-          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
-      accept(idx, raw, canon, end_key);
+      accept(idx, raw, canon,
+             CachedCanonicalWord(line->last_word(), converter,
+                                 canon_word_cache));
     }
     // Pass 2: best reading for up to kMaxLineCandidates distinct endings.
     // Filter by ending key first to avoid constructing full strings for most
-    // lines in final_state.
+    // lines in final_state. Never retain a reference into canon_word_cache
+    // across build_texts(), which may clear the cache at its entry cap.
     for (size_t idx = 0;
          idx < ranked.size() && ending_counts.size() < kMaxLineCandidates &&
          result.size() < kMaxFinalLines;
          ++idx) {
       const auto* line = ranked[idx];
-      const string& end_key =
-          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
-      if (ending_counts.find(end_key) != ending_counts.end())
+      if (ending_counts.find(CachedCanonicalWord(
+              line->last_word(), converter, canon_word_cache)) !=
+          ending_counts.end())
         continue;
       build_texts(line, raw, canon);
       if (raw_texts.count(raw) || canon_texts.count(canon))
         continue;
-      accept(idx, raw, canon, end_key);
+      accept(idx, raw, canon,
+             CachedCanonicalWord(line->last_word(), converter,
+                                 canon_word_cache));
     }
     // Pass 3: runner-up prefix for each already-selected ending. Reserve up to
     // two trailing slots when top raw-distinct script variants were deferred.
@@ -457,9 +463,8 @@ struct BeamSearch {
          remaining_runner_ups > 0;
          ++idx) {
       const auto* line = ranked[idx];
-      const string& end_key =
-          CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
-      auto it = ending_counts.find(end_key);
+      auto it = ending_counts.find(CachedCanonicalWord(
+          line->last_word(), converter, canon_word_cache));
       if (it == ending_counts.end() || it->second >= 2)
         continue;
       build_texts(line, raw, canon);
@@ -470,7 +475,10 @@ struct BeamSearch {
           deferred_raw_variants.push_back(idx);
         continue;
       }
-      accept(idx, raw, canon, end_key);
+      result.push_back(ranked[idx]);
+      raw_texts.insert(raw);
+      canon_texts.insert(canon);
+      ++it->second;
       --remaining_runner_ups;
     }
     // Pass 4: append deferred raw-distinct script variants (for Traditional
@@ -490,9 +498,9 @@ struct BeamSearch {
       for (size_t idx = 0;
            idx < ranked.size() && result.size() < kMaxLineCandidates; ++idx) {
         const auto* line = ranked[idx];
-        const string& end_key =
-            CachedCanonicalWord(line->last_word(), converter, canon_word_cache);
-        if (ending_counts.find(end_key) == ending_counts.end())
+        if (ending_counts.find(CachedCanonicalWord(
+                line->last_word(), converter, canon_word_cache)) ==
+            ending_counts.end())
           continue;
         raw = LineText(line);
         if (raw_texts.insert(raw).second)
@@ -555,7 +563,7 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
               candidate.empty() ? preceding_text : candidate.context();
           double weight = candidate.weight +
                           EvaluateEdge(context, *entry, is_rear, grammar_.get(),
-                                       candidate.last_word(), converter_,
+                                       candidate.last_word(), converter_.get(),
                                        s2t_cache_);
           Line new_line{&candidate, entry.get(), end_pos, weight};
           Line& best = Strategy::BestLineToUpdate(target_state, new_line);
@@ -577,7 +585,7 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
   vector<vector<double>> cumulative_weights;
   hash_set<string> texts;
   auto lines =
-      Strategy::FinalLines(found->second, compare_, converter_, s2t_cache_);
+      Strategy::FinalLines(found->second, compare_, converter_.get(), s2t_cache_);
   // Keep the model's first choice and its score unchanged. Within the retained
   // paths, offer a compositional alternative in the second slot rather than
   // filling the first slots with one lexical segmentation. This is candidate
@@ -643,7 +651,7 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
                    : (j - 1 == replace_idx ? replacement.text
                                            : components[j - 1].text);
         weight += EvaluateEdge(context, part, position == total_length,
-                               grammar_.get(), last_word, converter_,
+                               grammar_.get(), last_word, converter_.get(),
                                s2t_cache_);
       } else {
         weight += orig_weights[j] - orig_weights[j - 1];

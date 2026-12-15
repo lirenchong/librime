@@ -79,7 +79,7 @@ class Poet {
   const Language* language_;
   the<Grammar> grammar_;
   Compare compare_;
-  const opencc::SimpleConverter* converter_ = nullptr;
+  an<const opencc::SimpleConverter> converter_;
   mutable hash_map<string, string> s2t_cache_;
 };
 
