@@ -828,3 +828,62 @@ TEST(RimeCompositionQualityTest, OldPoetSurvivesConverterReloadAcrossDataDirSwit
   Poet reloaded_poet(nullptr, nullptr);
   EXPECT_EQ("一块糖", reloaded_poet.MakeSentence(graph, 6, "")->text());
 }
+
+TEST(RimeCompositionQualityTest,
+     CompositionalComplementPathPreservedBesideStoredHomophonePhrases) {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&graph](int start, int end, const string& text,
+                      std::initializer_list<int> code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.assign(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  // Stored homophone phrases (玩的 / 晚的) occupy the first two slots of the
+  // winning ending (文件) with zero functional connections. The compositional
+  // complement path (爲+處理完+的+文件 -> 未+處理完+的+文件) must still be
+  // retained and prefix-swapped without altering model winner #1.
+  add(0, 6, "未处理", {1, 2, 3}, -1);
+  add(6, 10, "玩的", {4, 5}, -1);
+  add(6, 10, "晚的", {4, 5}, -2);
+  add(0, 2, "爲", {1}, -1);
+  add(0, 2, "未", {1}, -4);
+  add(2, 8, "处理完", {2, 3, 4}, -2);
+  add(8, 10, "的", {5}, -1.5);
+  add(10, 14, "文件", {6, 7}, -1);
+  add(10, 14, "稳健", {6, 7}, -3);
+  auto sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 3);
+  EXPECT_EQ("未处理玩的文件", sentences[0]->text());
+  bool found_unhandled = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未处理完的文件") {
+      found_unhandled = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_unhandled);
+
+  // Split verb + result complement + particle (未整理 + 完 + 的 + 文件) also
+  // earns the same compositional connection as a stored verb-complement phrase.
+  graph.clear();
+  add(0, 6, "未整理", {1, 2, 3}, -1);
+  add(6, 10, "玩的", {4, 5}, -1);
+  add(6, 10, "晚的", {4, 5}, -2);
+  add(6, 8, "完", {4}, -2.5);
+  add(8, 10, "的", {5}, -1);
+  add(10, 14, "文件", {6, 7}, -1);
+  sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 3);
+  EXPECT_EQ("未整理玩的文件", sentences[0]->text());
+  bool found_unsorted = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未整理完的文件") {
+      found_unsorted = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_unsorted);
+}
