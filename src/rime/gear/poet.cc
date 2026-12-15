@@ -75,20 +75,27 @@ struct Line {
                  suffix != current->text.begin();
              ++length) {
           utf8::prior(suffix, current->text.begin());
-          if (FunctionWordRoles(string(suffix, current->text.end())) &
+          if (FunctionWordRoles(std::string_view(
+                  &*suffix, current->text.end() - suffix)) &
               kAfterPhrase) {
             ++count;
             break;
           }
         }
-        // The dictionary can instead attach the relation to its object
-        // (定位 + 到哪里). Recognize the same boundary in that segmentation.
-        if (previous && previous->code.size() > 1 &&
-            !FunctionWordRoles(previous->text)) {
+        // The dictionary can instead attach a relation or particle to its
+        // object (e.g. 定位 + 到哪里, 处理完 + 的问题, 部署 + 的服务).
+        // Recognize the same boundary in that segmentation.
+        if (previous &&
+            ((previous->code.size() > 1 &&
+              !FunctionWordRoles(previous->text)) ||
+             complement_after_phrase)) {
           auto prefix = current->text.begin();
           utf8::next(prefix, current->text.end());
-          if (FunctionWordRoles(string(current->text.begin(), prefix)) &
-              kRelation)
+          const unsigned lead_roles = FunctionWordRoles(std::string_view(
+              current->text.data(), prefix - current->text.begin()));
+          if (complement_after_phrase
+                  ? (lead_roles & (kParticle | kAspect))
+                  : (lead_roles & (kRelation | kParticle)))
             ++count;
         }
       }
@@ -408,6 +415,8 @@ struct BeamSearch {
       int count = 0;
       size_t max_connections = 0;
       bool added_compositional = false;
+      size_t best_comp_idx = 0;
+      size_t best_comp_conns = 0;
     };
     hash_map<string, EndingInfo> ending_counts;
     vector<size_t> deferred_raw_variants;
@@ -479,50 +488,105 @@ struct BeamSearch {
              CachedCanonicalWord(line->last_word(), converter,
                                  canon_word_cache));
     }
-    // Pass 3a: runner-up prefix for each already-selected ending, plus one
-    // compositional alternative for the winning ending (higher
-    // functional_connections, e.g. 处理完+的+文件 beside 玩的+文件 / 晚的+文件)
-    // within a bounded prefix of ranked. Reserve up to two trailing slots when
-    // top raw-distinct script variants were deferred.
+    // Reserve up to two trailing slots when top raw-distinct script variants
+    // were deferred.
     const size_t canonical_limit =
         kMaxFinalLines - std::min<size_t>(deferred_raw_variants.size(), 2);
-    const string winner_end_key =
-        result.empty()
-            ? string()
-            : CachedCanonicalWord(result.front()->last_word(), converter,
-                                  canon_word_cache);
+    // Pass 3a: when the winning reading has zero functional connections (e.g.
+    // stored homophone phrases 玩的/晚的 crowding out 完+的), retain the
+    // strongest compositional reading for up to kMaxCompositionalEndings
+    // selected zero-connection endings within a bounded prefix of ranked.
+    // Running this before generic runner-ups keeps valid compositional
+    // readings under homophone endings (e.g. 任务 beside 人物, 实践 beside
+    // 时间/事件) instead of spending their second slot on another flat phrase.
+    if (!result.empty() && result.front()->functional_connections() == 0 &&
+        result.size() < canonical_limit) {
+      const string winner_end_key = CachedCanonicalWord(
+          result.front()->last_word(), converter, canon_word_cache);
+      const size_t compositional_scan_limit =
+          std::min<size_t>(ranked.size(), 32);
+      bool any_comp_found = false;
+      for (size_t idx = 0; idx < compositional_scan_limit; ++idx) {
+        const auto* line = ranked[idx];
+        auto it = ending_counts.find(CachedCanonicalWord(
+            line->last_word(), converter, canon_word_cache));
+        if (it == ending_counts.end() || it->second.max_connections > 0)
+          continue;
+        const size_t conns = line->functional_connections();
+        if (conns > it->second.best_comp_conns) {
+          it->second.best_comp_conns = conns;
+          it->second.best_comp_idx = idx;
+          any_comp_found = true;
+        }
+      }
+      if (any_comp_found) {
+        struct CompositionalPick {
+          hash_map<string, EndingInfo>::iterator it;
+          bool is_winner = false;
+        };
+        vector<CompositionalPick> picks;
+        picks.reserve(ending_counts.size());
+        for (auto it = ending_counts.begin(); it != ending_counts.end(); ++it) {
+          if (it->second.best_comp_conns > 0) {
+            picks.push_back({it, it->first == winner_end_key});
+          }
+        }
+        std::sort(picks.begin(), picks.end(),
+                  [](const CompositionalPick& a, const CompositionalPick& b) {
+                    if (a.is_winner != b.is_winner)
+                      return a.is_winner;
+                    if (a.it->second.best_comp_conns !=
+                        b.it->second.best_comp_conns) {
+                      return a.it->second.best_comp_conns >
+                             b.it->second.best_comp_conns;
+                    }
+                    return a.it->second.best_comp_idx <
+                           b.it->second.best_comp_idx;
+                  });
+        constexpr size_t kMaxCompositionalEndings = 3;
+        size_t added_compositional = 0;
+        for (const auto& pick : picks) {
+          if (result.size() >= canonical_limit ||
+              added_compositional >= kMaxCompositionalEndings)
+            break;
+          auto& info = pick.it->second;
+          if (info.added_compositional)
+            continue;
+          const size_t pick_idx = info.best_comp_idx;
+          const auto* line = ranked[pick_idx];
+          build_texts(line, raw, canon);
+          if (raw_texts.count(raw))
+            continue;
+          if (canon_texts.count(canon)) {
+            if (pick_idx < 8 && deferred_raw_variants.size() < 2)
+              deferred_raw_variants.push_back(pick_idx);
+            continue;
+          }
+          push_result(line, true);
+          raw_texts.insert(raw);
+          canon_texts.insert(canon);
+          info.max_connections = info.best_comp_conns;
+          ++info.count;
+          info.added_compositional = true;
+          ++added_compositional;
+        }
+      }
+    }
+    // Pass 3b: runner-up prefix for each remaining already-selected ending.
     size_t remaining_runner_ups = 0;
     for (const auto& kv : ending_counts) {
       if (kv.second.count < 2)
         ++remaining_runner_ups;
     }
-    const size_t compositional_scan_limit =
-        std::min<size_t>(ranked.size(), 24);
-    bool need_winner_compositional =
-        !winner_end_key.empty() &&
-        ending_counts[winner_end_key].max_connections == 0;
     for (size_t idx = 0;
          idx < ranked.size() && result.size() < canonical_limit &&
-         (remaining_runner_ups > 0 ||
-          (need_winner_compositional && idx < compositional_scan_limit));
+         remaining_runner_ups > 0;
          ++idx) {
       const auto* line = ranked[idx];
       auto it = ending_counts.find(CachedCanonicalWord(
           line->last_word(), converter, canon_word_cache));
-      if (it == ending_counts.end())
+      if (it == ending_counts.end() || it->second.count >= 2)
         continue;
-      auto& info = it->second;
-      bool is_runner_up = info.count < 2;
-      bool is_compositional = false;
-      if (!is_runner_up) {
-        if (!need_winner_compositional || idx >= compositional_scan_limit ||
-            it->first != winner_end_key || info.added_compositional ||
-            info.count > 2)
-          continue;
-        if (line->functional_connections() <= info.max_connections)
-          continue;
-        is_compositional = true;
-      }
       build_texts(line, raw, canon);
       if (raw_texts.count(raw))
         continue;
@@ -531,48 +595,14 @@ struct BeamSearch {
           deferred_raw_variants.push_back(idx);
         continue;
       }
-      push_result(ranked[idx], is_compositional);
+      push_result(line, false);
       raw_texts.insert(raw);
       canon_texts.insert(canon);
       const size_t conns = line->functional_connections();
-      if (conns > info.max_connections)
-        info.max_connections = conns;
-      ++info.count;
-      if (is_runner_up)
-        --remaining_runner_ups;
-      if (is_compositional) {
-        info.added_compositional = true;
-        need_winner_compositional = false;
-      }
-    }
-    // Pass 3b: in spare slots, when the winning ending had zero functional
-    // connections, also retain a compositional alternative for other selected
-    // endings (e.g. 处理完+的+任务 beside 玩的+任务 / 晚的+任务) within a small
-    // bounded scan so long-sentence latency stays unchanged.
-    if (result.size() < canonical_limit && !winner_end_key.empty() &&
-        result.front()->functional_connections() == 0) {
-      for (size_t idx = 0;
-           idx < compositional_scan_limit && result.size() < canonical_limit;
-           ++idx) {
-        const auto* line = ranked[idx];
-        auto it = ending_counts.find(CachedCanonicalWord(
-            line->last_word(), converter, canon_word_cache));
-        if (it == ending_counts.end() || it->second.added_compositional ||
-            it->second.count != 2 || it->second.max_connections > 0)
-          continue;
-        const size_t conns = line->functional_connections();
-        if (conns == 0)
-          continue;
-        build_texts(line, raw, canon);
-        if (raw_texts.count(raw) || canon_texts.count(canon))
-          continue;
-        push_result(ranked[idx], true);
-        raw_texts.insert(raw);
-        canon_texts.insert(canon);
+      if (conns > it->second.max_connections)
         it->second.max_connections = conns;
-        ++it->second.count;
-        it->second.added_compositional = true;
-      }
+      ++it->second.count;
+      --remaining_runner_ups;
     }
     // Pass 4: append deferred raw-distinct script variants (for Traditional
     // display) in spare slots without adding new endings or crowding Pass 1-3.
@@ -802,9 +832,11 @@ vector<an<Sentence>> Poet::MakeSentencesWithStrategy(
     if (paired.size() == kMaxSentences)
       break;
     // Synthesize paired pronoun/prefix counterparts for leading base sentences
-    // (s_idx < 4) or retained compositional alternatives, capped at 3 paired
-    // sources to preserve baseline hot-path cost.
-    if ((s_idx >= 4 && !sentence_compositional[s_idx]) || paired_sources >= 3)
+    // (s_idx < 4, capped at 3 sources) or retained compositional alternatives
+    // (capped at 4 sources so up to 3 homophone endings can all be paired).
+    const size_t max_paired_sources = sentence_compositional[s_idx] ? 4 : 3;
+    if ((s_idx >= 4 && !sentence_compositional[s_idx]) ||
+        paired_sources >= max_paired_sources)
       continue;
     bool added = false;
     const auto& components = sentence->components();

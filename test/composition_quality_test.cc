@@ -887,3 +887,107 @@ TEST(RimeCompositionQualityTest,
   }
   EXPECT_TRUE(found_unsorted);
 }
+
+TEST(RimeCompositionQualityTest,
+     CompositionalPathsPreservedAcrossHomophoneEndings) {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&graph](int start, int end, const string& text,
+                      std::initializer_list<int> code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.assign(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  // Seven homophone endings fill Pass 2, and flat homophone phrases (玩的/晚的)
+  // outrank the compositional path (爲+处理完+的) on every ending. Both the
+  // primary ending (人物) and peer homophone ending (任务) must retain their
+  // compositional readings (and prefix swaps) for selection without replacing
+  // 人物 with 任务.
+  add(0, 6, "未处理", {1, 2, 3}, -1);
+  add(6, 10, "玩的", {4, 5}, -1);
+  add(6, 10, "晚的", {4, 5}, -2);
+  add(0, 2, "爲", {1}, -1);
+  add(0, 2, "未", {1}, -4);
+  add(2, 8, "处理完", {2, 3, 4}, -2);
+  add(8, 10, "的", {5}, -1.5);
+  add(10, 14, "人物", {6, 7}, -1.0);
+  add(10, 14, "任务", {6, 7}, -1.1);
+  add(10, 14, "人武", {6, 7}, -3.0);
+  add(10, 14, "人无", {6, 7}, -3.1);
+  add(10, 14, "壬午", {6, 7}, -3.2);
+  add(10, 14, "人五", {6, 7}, -3.3);
+  add(10, 14, "人舞", {6, 7}, -3.4);
+  auto sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 4);
+  EXPECT_EQ("未处理玩的人物", sentences[0]->text());
+  bool found_character = false;
+  bool found_task = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未处理完的人物")
+      found_character = true;
+    if (sentence->text() == "未处理完的任务")
+      found_task = true;
+  }
+  EXPECT_TRUE(found_character);
+  EXPECT_TRUE(found_task);
+
+  // Split verb + complement + particle (未整理 + 完 + 的) across homophone
+  // endings also preserves both 人物 and 任务 without displacing model #1.
+  graph.clear();
+  add(0, 6, "未整理", {1, 2, 3}, -1);
+  add(6, 10, "玩的", {4, 5}, -1);
+  add(6, 10, "晚的", {4, 5}, -2);
+  add(6, 8, "完", {4}, -2.5);
+  add(8, 10, "的", {5}, -1);
+  add(10, 14, "人物", {6, 7}, -1.0);
+  add(10, 14, "任务", {6, 7}, -1.1);
+  add(10, 14, "人武", {6, 7}, -3.0);
+  add(10, 14, "人无", {6, 7}, -3.1);
+  add(10, 14, "壬午", {6, 7}, -3.2);
+  add(10, 14, "人五", {6, 7}, -3.3);
+  add(10, 14, "人舞", {6, 7}, -3.4);
+  sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 4);
+  EXPECT_EQ("未整理玩的人物", sentences[0]->text());
+  found_character = false;
+  found_task = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未整理完的人物")
+      found_character = true;
+    if (sentence->text() == "未整理完的任务")
+      found_task = true;
+  }
+  EXPECT_TRUE(found_character);
+  EXPECT_TRUE(found_task);
+
+  // When the dictionary attaches 的 to a three-char object (的问题 beside
+  // 的+文体), it must earn the same functional connection as split 的+问题 so
+  // the primary ending is not displaced by a secondary homophone ending.
+  graph.clear();
+  add(0, 6, "未处理", {1, 2, 3}, -1);
+  add(6, 10, "玩的", {4, 5}, -1);
+  add(6, 10, "晚的", {4, 5}, -2);
+  add(0, 2, "爲", {1}, -1);
+  add(0, 2, "未", {1}, -4);
+  add(2, 8, "处理完", {2, 3, 4}, -2);
+  add(8, 10, "的", {5}, -1.5);
+  add(8, 14, "的问题", {5, 6, 7}, -2.0);
+  add(10, 14, "问题", {6, 7}, -1.0);
+  add(10, 14, "文体", {6, 7}, -1.5);
+  sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 4);
+  EXPECT_EQ("未处理玩的问题", sentences[0]->text());
+  EXPECT_EQ("爲处理完的问题", sentences[1]->text());
+  bool found_problem = false;
+  bool found_style = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未处理完的问题")
+      found_problem = true;
+    if (sentence->text() == "未处理完的文体")
+      found_style = true;
+  }
+  EXPECT_TRUE(found_problem);
+  EXPECT_TRUE(found_style);
+}
