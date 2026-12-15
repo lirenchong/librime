@@ -54,6 +54,20 @@ TEST_F(RimeDictionaryTest, SimpleLookup) {
   EXPECT_EQ("zhong", raw_code.ToString());
 }
 
+TEST_F(RimeDictionaryTest, PreviewDoesNotConsumeOriginalEntries) {
+  rime::DictEntryIterator original;
+  dict_->LookupWords(&original, "shu", false);
+  ASSERT_FALSE(original.exhausted());
+  auto preview = original;
+  rime::DictEntryIterator skipped;
+  skipped = original;
+  ASSERT_TRUE(preview.Next());
+  ASSERT_TRUE(skipped.Skip(2));
+  EXPECT_EQ("书", original.Peek()->text);
+  EXPECT_EQ("数", preview.Peek()->text);
+  EXPECT_EQ("树", skipped.Peek()->text);
+}
+
 TEST_F(RimeDictionaryTest, PredictiveLookup) {
   ASSERT_TRUE(dict_->loaded());
   rime::DictEntryIterator it;
