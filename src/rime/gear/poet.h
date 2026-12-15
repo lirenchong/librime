@@ -40,9 +40,11 @@ class Poet {
                             size_t total_length,
                             const string& preceding_text);
 
-  // Up to seven complete lines, including dictionary-backed 他/她 counterparts.
-  // Leave script-converted deduplication to the existing filters. Not global
-  // K-best: partial lines still merge by their two-word scoring context.
+  // Up to fourteen complete lines (at most seven distinct canonical endings
+  // plus runner-up prefixes and dictionary-backed 他/她/它 or prefix-function
+  // counterparts). Leave script-converted deduplication to the existing
+  // filters. Not global K-best: partial lines still merge by their two-word
+  // scoring context.
   vector<an<Sentence>> MakeSentences(const WordGraph& graph,
                                    size_t total_length,
                                    const string& preceding_text);

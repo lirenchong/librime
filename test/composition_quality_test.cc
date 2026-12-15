@@ -27,10 +27,19 @@ TEST(RimeCompositionQualityTest, CompleteAlternativesCanShareTheirFinalWord) {
   for (const auto& text : {"丁", "戊", "己", "庚", "辛", "壬", "癸"})
     add(2, 4, text, -100);
   auto sentences = poet.MakeSentences(graph, 4, "");
-  ASSERT_EQ(7, sentences.size());
+  ASSERT_EQ(14, sentences.size());
   EXPECT_EQ("甲丙", sentences[0]->text());
   EXPECT_EQ("乙丙", sentences[1]->text());
   EXPECT_GT(sentences[1]->weight(), sentences[2]->weight());
+  // Runner-up prefix for non-top endings is also retained within the bound.
+  bool found_runner_up = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "乙丁") {
+      found_runner_up = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_runner_up);
 }
 
 TEST(RimeCompositionQualityTest, BoundedDistinctCompleteNativeSentences) {
@@ -261,6 +270,128 @@ TEST(RimeCompositionQualityTest, HomophonePrefixKeepsNativeCodesAndExistingChoic
   EXPECT_EQ("夜晚的灯光", sentences[0]->text());
   for (const auto& sentence : sentences)
     EXPECT_NE("也晚的灯光", sentence->text());
+}
+
+TEST(RimeCompositionQualityTest, PronounRecallIncludesItWithoutRewritingLexicalCompounds) {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&](int start, int end, const string& text,
+                 std::initializer_list<int> code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.assign(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  // Genuine pronoun slot: 把他/把她/把它 all share the same code on [0,4].
+  // Even with many competing verb homophones, 把它打开 must not be dropped,
+  // and model winner #1 (把他打开) plus #2 (把她打开) stay intact.
+  add(0, 4, "把他", {1, 2}, -1);
+  add(0, 4, "把她", {1, 2}, -3);
+  add(0, 4, "把它", {1, 2}, -5);
+  add(4, 8, "打开", {3, 4}, -1);
+  int c = 5;
+  for (const auto& verb : {"大开", "答开", "大楷", "打凯", "达开", "搭开"}) {
+    add(4, 8, verb, {3, c}, -double(c));
+    ++c;
+  }
+  auto sentences = poet.MakeSentences(graph, 8, "");
+  ASSERT_GE(sentences.size(), 3);
+  EXPECT_EQ("把他打开", sentences[0]->text());
+  EXPECT_EQ("把她打开", sentences[1]->text());
+  EXPECT_EQ("把它打开", sentences[2]->text());
+  EXPECT_EQ(sentences[0]->code(), sentences[2]->code());
+
+  // Lexical compound without a 他/她 gender pair (其他/其它 without 其她) must
+  // not be treated as a pronoun slot.
+  graph.clear();
+  add(0, 4, "其他", {1, 2}, -1);
+  add(0, 4, "其它", {1, 2}, -5);
+  add(4, 6, "的", {3}, -1);
+  add(6, 8, "人", {4}, -1);
+  add(6, 8, "事", {5}, -2);
+  sentences = poet.MakeSentences(graph, 8, "");
+  ASSERT_FALSE(sentences.empty());
+  EXPECT_EQ("其他的人", sentences[0]->text());
+  for (const auto& sentence : sentences) {
+    EXPECT_NE("其它的人", sentence->text());
+  }
+}
+
+TEST(RimeCompositionQualityTest, PrefixSwapNotSuppressedByUnrelatedOrLowerScoredPrefix) {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&](int start, int end, const string& text,
+                 std::initializer_list<int> code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.assign(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  // An earlier sentence starting with 未 (未处理+玩+的问题) must not suppress
+  // swapping 爲->未 on a later sentence (爲+处理完+的问题 -> 未+处理完+的问题).
+  add(0, 6, "未处理", {1, 2, 3}, -1);
+  add(6, 8, "玩", {4}, -1);
+  add(6, 8, "晚", {4}, -2.5);
+  add(8, 14, "的问题", {5, 6, 7}, -1);
+  add(0, 2, "爲", {1}, -1);
+  add(0, 2, "未", {1}, -4);
+  add(2, 8, "处理完", {2, 3, 4}, -1.5);
+  auto sentences = poet.MakeSentences(graph, 14, "");
+  ASSERT_GE(sentences.size(), 3);
+  EXPECT_EQ("未处理玩的问题", sentences[0]->text());
+  bool found = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "未处理完的问题") {
+      found = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found);
+
+  // A lower-scoring unrelated sentence starting with 未 (未补数) must not
+  // suppress swapping 爲->未 on the winner (爲部署 -> 未部署).
+  graph.clear();
+  add(0, 2, "爲", {1}, -1);
+  add(0, 2, "未", {1}, -3);
+  add(2, 6, "部署", {2, 3}, -1);
+  add(2, 6, "不熟", {2, 3}, -2);
+  add(0, 4, "未补", {1, 2}, -5);
+  add(4, 6, "数", {3}, -5);
+  sentences = poet.MakeSentences(graph, 6, "");
+  ASSERT_GE(sentences.size(), 2);
+  EXPECT_EQ("爲部署", sentences[0]->text());
+  EXPECT_EQ("未部署", sentences[1]->text());
+}
+
+TEST(RimeCompositionQualityTest, RunnerUpPrefixRecalledForNonTopEndings) {
+  Poet poet(nullptr, nullptr);
+  WordGraph graph;
+  auto add = [&](int start, int end, const string& text,
+                 std::initializer_list<int> code, double weight) {
+    auto entry = New<DictEntry>();
+    entry->text = text;
+    entry->code.assign(code);
+    entry->weight = weight;
+    graph[start][end].push_back(entry);
+  };
+  add(0, 4, "别停", {1, 2}, -1);
+  add(0, 4, "别听", {1, 2}, -3);
+  add(4, 8, "下车", {3, 4}, -1);
+  add(4, 8, "瞎扯", {3, 4}, -2);
+  add(4, 8, "下撤", {3, 4}, -4);
+  auto sentences = poet.MakeSentences(graph, 8, "");
+  ASSERT_GE(sentences.size(), 4);
+  EXPECT_EQ("别停下车", sentences[0]->text());
+  bool found = false;
+  for (const auto& sentence : sentences) {
+    if (sentence->text() == "别听瞎扯") {
+      found = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found);
 }
 
 TEST(RimeCompositionQualityTest, LegacyHostKeepsExistingContextUntilOptIn) {
